@@ -1,0 +1,52 @@
+name: Gerar vídeo
+
+on:
+  workflow_dispatch:
+    inputs:
+      tema:
+        description: "Tema da receita (deixe vazio para sortear de temas.txt)"
+        required: false
+        type: string
+  schedule:
+    - cron: "0 12 * * 1,4"   # segunda e quinta, 9h no horário de Brasília
+
+jobs:
+  gerar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Instalar FFmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+
+      - name: Instalar bibliotecas
+        run: pip install -r requirements.txt
+
+      - name: Gerar vídeo
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
+          TEMA_INFORMADO: ${{ inputs.tema }}
+        run: |
+          TEMA="$TEMA_INFORMADO"
+          if [ -z "$TEMA" ]; then
+            TEMA=$(grep -v '^\s*$' temas.txt | shuf -n 1)
+          fi
+          echo "Tema: $TEMA"
+          python gerar_video.py "$TEMA"
+
+      - name: Salvar resultado
+        uses: actions/upload-artifact@v4
+        with:
+          name: video
+          path: |
+            saida/*/final.mp4
+            saida/*/legenda_post.txt
+            saida/*/roteiro.json
+          retention-days: 14
+          
