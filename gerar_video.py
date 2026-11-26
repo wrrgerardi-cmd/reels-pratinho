@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Gerador de Reels "faceless" - @guiapratinhofeliz (Receitas Infantis)
-Fluxo: tema -> roteiro (Gemini) -> voz (edge-tts) -> b-roll (Pexels)
+Fluxo: tema -> roteiro (Gemini) -> voz (edge-tts) -> b-roll (Pixabay ou Pexels)
        -> legendas (ASS) -> montagem (FFmpeg) -> saida/<pasta>/final.mp4
 
 Uso:
@@ -24,6 +24,7 @@ import requests
 # ----------------------------- CONFIGURAÇÃO -----------------------------
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
 PEXELS_API_KEY = os.environ.get("PEXELS_API_KEY", "")
+PIXABAY_API_KEY = os.environ.get("PIXABAY_API_KEY", "")
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
 VOZ = os.environ.get("VOZ", "pt-BR-FranciscaNeural")
 VELOCIDADE = os.environ.get("VELOCIDADE", "+5%")
@@ -124,7 +125,7 @@ def gerar_voz(texto: str, mp3: Path, wav: Path):
 
 
 # -------------------------------- 3. B-ROLL --------------------------------
-def buscar_clipe(consulta: str, usados: set, destino: Path):
+def buscar_pexels(consulta: str, usados: set, destino: Path):
     headers = {"Authorization": PEXELS_API_KEY}
     for q in (consulta, "cooking food kitchen"):
         r = requests.get("https://api.pexels.com/videos/search", headers=headers,
@@ -145,6 +146,37 @@ def buscar_clipe(consulta: str, usados: set, destino: Path):
         with open(destino, "wb") as f:
             for bloco in resp.iter_content(1 << 16):
                 f.write(bloco)
+
+
+def buscar_pixabay(consulta: str, usados: set, destino: Path):
+    palavras = consulta.split()
+    tentativas = [consulta, " ".join(palavras[:2]), "cooking food kitchen"]
+    hits = []
+    for q in tentativas:
+        r = requests.get("https://pixabay.com/api/videos/",
+                         params={"key": PIXABAY_API_KEY, "q": q, "per_page": 20,
+                                 "safesearch": "true"}, timeout=30)
+        hits = [h for h in r.json().get("hits", []) if h["id"] not in usados]
+        if hits:
+            break
+    if not hits:
+        sys.exit(f"Nenhum vídeo encontrado no Pixabay para: {consulta}")
+    h = random.choice(hits[:10])
+    usados.add(h["id"])
+    tamanhos = h["videos"]
+    link = (tamanhos.get("large", {}).get("url")
+            or tamanhos.get("medium", {}).get("url")
+            or tamanhos.get("small", {}).get("url"))
+    with requests.get(link, stream=True, timeout=120) as resp:
+        with open(destino, "wb") as f:
+            for bloco in resp.iter_content(1 << 16):
+                f.write(bloco)
+
+
+def buscar_clipe(consulta: str, usados: set, destino: Path):
+    if PIXABAY_API_KEY:
+        return buscar_pixabay(consulta, usados, destino)
+    return buscar_pexels(consulta, usados, destino)
 
 
 def montar_cena(clipe: Path, dur: float, destino: Path):
@@ -212,8 +244,8 @@ def montagem_final(pasta: Path):
 
 # ----------------------------------- MAIN -----------------------------------
 def main():
-    if not GEMINI_API_KEY or not PEXELS_API_KEY:
-        sys.exit("Defina as variáveis GEMINI_API_KEY e PEXELS_API_KEY.")
+    if not GEMINI_API_KEY or not (PIXABAY_API_KEY or PEXELS_API_KEY):
+        sys.exit("Defina GEMINI_API_KEY e também PIXABAY_API_KEY (ou PEXELS_API_KEY).")
     tema = " ".join(sys.argv[1:]).strip() or input("Tema da receita: ").strip()
 
     print("1/5 Gerando roteiro...")
@@ -257,3 +289,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+       
