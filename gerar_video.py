@@ -25,7 +25,7 @@ import requests
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
 PEXELS_API_KEY = os.environ.get("PEXELS_API_KEY", "")
 PIXABAY_API_KEY = os.environ.get("PIXABAY_API_KEY", "")
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "")  # vazio = escolher automático
 VOZ = os.environ.get("VOZ", "pt-BR-FranciscaNeural")
 VELOCIDADE = os.environ.get("VELOCIDADE", "+5%")
 MUSICA = Path("musica.mp3")  # opcional: coloque um mp3 livre de direitos aqui
@@ -81,38 +81,45 @@ def _url_gemini(modelo: str) -> str:
             f"{modelo}:generateContent?key={GEMINI_API_KEY}")
 
 
-def escolher_modelo() -> str:
-    """Pergunta ao Google quais modelos existem e escolhe um 'flash' atual."""
-    r = requests.get("https://generativelanguage.googleapis.com/v1beta/models",
-                     params={"key": GEMINI_API_KEY, "pageSize": 100}, timeout=30)
-    if r.status_code != 200:
-        print(f"Não consegui listar os modelos ({r.status_code}): {r.text[:200]}")
-        return ""
-    nomes = [m["name"].split("/")[-1] for m in r.json().get("models", [])
-             if "generateContent" in m.get("supportedGenerationMethods", [])]
-    print("Modelos disponíveis:", ", ".join(nomes))
-    if "gemini-flash-latest" in nomes:
-        return "gemini-flash-latest"
-    evitar = ("lite", "image", "tts", "live", "audio", "thinking", "exp",
-              "preview", "vision", "robotics", "computer", "native", "gemma")
-
-    def versao(n):
-        return [float(x) for x in re.findall(r"\d+(?:\.\d+)?", n)]
-
-    bons = [n for n in nomes if "flash" in n and not any(e in n for e in evitar)]
-    if not bons:
-        bons = [n for n in nomes if "flash" in n]
-    return max(bons, key=versao) if bons else ""
+def listar_modelos() -> list:
+    """Lista os modelos 'flash' disponíveis, do mais novo para o mais antigo."""
+    padrao = ["gemini-3.8-flash", "gemini-3.7-flash", "gemini-flash-latest"]
+    try:
+        r = requests.get("https://generativelanguage.googleapis.com/v1beta/models",
+                         params={"key": GEMINI_API_KEY, "pageSize": 100}, timeout=30)
+        if r.status_code != 200:
+            print(f"Não consegui listar os modelos ({r.status_code}).")
+            return padrao
+        nomes = [m["name"].split("/")[-1] for m in r.json().get("models", [])
+                 if "generateContent" in m.get("supportedGenerationMethods", [])]
+    except requests.RequestException as e:
+        print("Falha ao listar modelos:", e)
+        return padrao
+    numerados = [n for n in nomes if re.fullmatch(r"gemini-\d+(?:\.\d+)?-flash", n)]
+    numerados.sort(key=lambda n: float(re.search(r"\d+(?:\.\d+)?", n).group()),
+                   reverse=True)
+    extras = [n for n in nomes if n == "gemini-flash-latest"]
+    return (numerados + extras) or padrao
 
 
 def gerar_roteiro(tema: str) -> dict:
-    modelo = GEMINI_MODEL
+    modelos = listar_modelos()
+    if GEMINI_MODEL:
+        modelos.insert(0, GEMINI_MODEL)
+    print("   modelos a tentar:", ", ".join(modelos[:5]))
     corpo = {
         "contents": [{"parts": [{"text": PROMPT.replace("{tema}", tema)}]}],
         "generationConfig": {"responseMimeType": "application/json"},
     }
-    for tentativa in range(4):
-        r = requests.post(_url_gemini(modelo), json=corpo, timeout=90)
+    total = min(len(modelos) * 2, 10)
+    for tentativa in range(total):
+        modelo = modelos[tentativa % len(modelos)]
+        try:
+            r = requests.post(_url_gemini(modelo), json=corpo, timeout=(15, 60))
+        except requests.RequestException as e:
+            print(f"Modelo {modelo}: erro de rede/tempo esgotado ({type(e).__name__}).")
+            time.sleep(3)
+            continue
         if r.status_code == 200:
             try:
                 texto = r.json()["candidates"][0]["content"]["parts"][0]["text"]
@@ -123,18 +130,12 @@ def gerar_roteiro(tema: str) -> dict:
                     return roteiro
             except (KeyError, IndexError, ValueError):
                 pass
-            print("Resposta do Gemini fora do formato, tentando de novo...")
+            print(f"Modelo {modelo}: resposta fora do formato.")
         else:
-            print(f"Gemini falhou ({r.status_code}) com o modelo {modelo}: "
-                  f"{r.text[:200]}")
-            if r.status_code == 404:
-                novo = escolher_modelo()
-                if novo and novo != modelo:
-                    print(f"Trocando para o modelo: {novo}")
-                    modelo = novo
-                    continue
-        time.sleep(5 * (tentativa + 1))
-    sys.exit("Não consegui gerar o roteiro. Verifique a chave e o modelo.")
+            print(f"Modelo {modelo}: erro {r.status_code} - {r.text[:150]!r}")
+        time.sleep(4 + tentativa * 2)
+    sys.exit("Não consegui gerar o roteiro com nenhum modelo. "
+             "Tente rodar de novo em alguns minutos (o Gemini pode estar sobrecarregado).")
 
 
 # --------------------------------- 2. VOZ ---------------------------------
