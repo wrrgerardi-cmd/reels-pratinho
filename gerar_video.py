@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Gerador de Reels "faceless" - @guiapratinhofeliz (Receitas Infantis)
-Fluxo: tema -> roteiro (Gemini) -> voz (edge-tts) -> b-roll (Pixabay ou Pexels)
+Fluxo: tema -> roteiro (Gemini ou Groq) -> voz (edge-tts) -> b-roll (Pixabay ou Pexels)
        -> legendas (ASS) -> montagem (FFmpeg) -> saida/<pasta>/final.mp4
 
 Uso:
@@ -26,6 +26,8 @@ GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
 PEXELS_API_KEY = os.environ.get("PEXELS_API_KEY", "")
 PIXABAY_API_KEY = os.environ.get("PIXABAY_API_KEY", "")
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "")  # vazio = escolher automático
+GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
+GROQ_MODEL = os.environ.get("GROQ_MODEL", "")  # vazio = escolher automático
 VOZ = os.environ.get("VOZ", "pt-BR-FranciscaNeural")
 VELOCIDADE = os.environ.get("VELOCIDADE", "+5%")
 MUSICA = Path("musica.mp3")  # opcional: coloque um mp3 livre de direitos aqui
@@ -102,40 +104,112 @@ def listar_modelos() -> list:
     return (numerados + extras) or padrao
 
 
-def gerar_roteiro(tema: str) -> dict:
+def _ler_roteiro(texto: str):
+    try:
+        texto = re.sub(r"^```(?:json)?|```$", "", texto.strip()).strip()
+        roteiro = json.loads(texto)
+        return roteiro if roteiro.get("cenas") else None
+    except (ValueError, AttributeError):
+        return None
+
+
+def _roteiro_gemini(tema: str):
     modelos = listar_modelos()
     if GEMINI_MODEL:
         modelos.insert(0, GEMINI_MODEL)
-    print("   modelos a tentar:", ", ".join(modelos[:5]))
     corpo = {
         "contents": [{"parts": [{"text": PROMPT.replace("{tema}", tema)}]}],
         "generationConfig": {"responseMimeType": "application/json"},
     }
-    total = min(len(modelos) * 2, 10)
-    for tentativa in range(total):
-        modelo = modelos[tentativa % len(modelos)]
+    for modelo in modelos[:4]:
         try:
-            r = requests.post(_url_gemini(modelo), json=corpo, timeout=(15, 60))
+            r = requests.post(_url_gemini(modelo), json=corpo, timeout=(10, 45))
         except requests.RequestException as e:
-            print(f"Modelo {modelo}: erro de rede/tempo esgotado ({type(e).__name__}).")
-            time.sleep(3)
+            print(f"Gemini {modelo}: {type(e).__name__}")
             continue
         if r.status_code == 200:
             try:
                 texto = r.json()["candidates"][0]["content"]["parts"][0]["text"]
-                texto = re.sub(r"^```(?:json)?|```$", "", texto.strip()).strip()
-                roteiro = json.loads(texto)
-                if roteiro.get("cenas"):
-                    print(f"   modelo usado: {modelo}")
-                    return roteiro
             except (KeyError, IndexError, ValueError):
-                pass
-            print(f"Modelo {modelo}: resposta fora do formato.")
+                texto = ""
+            roteiro = _ler_roteiro(texto)
+            if roteiro:
+                print(f"   roteiro: Gemini ({modelo})")
+                return roteiro
+            print(f"Gemini {modelo}: resposta fora do formato.")
         else:
-            print(f"Modelo {modelo}: erro {r.status_code} - {r.text[:150]!r}")
-        time.sleep(4 + tentativa * 2)
-    sys.exit("Não consegui gerar o roteiro com nenhum modelo. "
-             "Tente rodar de novo em alguns minutos (o Gemini pode estar sobrecarregado).")
+            print(f"Gemini {modelo}: erro {r.status_code}")
+        time.sleep(1)
+    return None
+
+
+def _modelos_groq() -> list:
+    lista = [GROQ_MODEL] if GROQ_MODEL else []
+    lista.append("llama-3.3-70b-versatile")
+    try:
+        r = requests.get("https://api.groq.com/openai/v1/models",
+                         headers={"Authorization": f"Bearer {GROQ_API_KEY}"}, timeout=20)
+        if r.status_code == 200:
+            ids = [m["id"] for m in r.json().get("data", [])]
+            lixo = ("whisper", "guard", "tts", "playai", "distil", "embed")
+            lista += [i for i in ids if not any(x in i for x in lixo)
+                      and any(x in i for x in ("70b", "120b", "versatile"))]
+    except requests.RequestException:
+        pass
+    vistos = []
+    for m in lista:
+        if m not in vistos:
+            vistos.append(m)
+    return vistos[:4]
+
+
+def _roteiro_groq(tema: str):
+    for modelo in _modelos_groq():
+        corpo = {
+            "model": modelo,
+            "messages": [{"role": "user", "content": PROMPT.replace("{tema}", tema)}],
+            "response_format": {"type": "json_object"},
+            "temperature": 0.7,
+        }
+        try:
+            r = requests.post("https://api.groq.com/openai/v1/chat/completions",
+                              headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
+                              json=corpo, timeout=(10, 60))
+        except requests.RequestException as e:
+            print(f"Groq {modelo}: {type(e).__name__}")
+            continue
+        if r.status_code == 200:
+            try:
+                texto = r.json()["choices"][0]["message"]["content"]
+            except (KeyError, IndexError, ValueError):
+                texto = ""
+            roteiro = _ler_roteiro(texto)
+            if roteiro:
+                print(f"   roteiro: Groq ({modelo})")
+                return roteiro
+            print(f"Groq {modelo}: resposta fora do formato.")
+        else:
+            print(f"Groq {modelo}: erro {r.status_code} - {r.text[:120]!r}")
+        time.sleep(1)
+    return None
+
+
+def gerar_roteiro(tema: str) -> dict:
+    provedores = []
+    if GEMINI_API_KEY:
+        provedores.append(_roteiro_gemini)
+    if GROQ_API_KEY:
+        provedores.append(_roteiro_groq)
+    for rodada in range(3):
+        for provedor in provedores:
+            roteiro = provedor(tema)
+            if roteiro:
+                return roteiro
+        espera = 20 * (rodada + 1)
+        print(f"Nenhum provedor respondeu. Nova rodada em {espera}s...")
+        time.sleep(espera)
+    sys.exit("Não consegui gerar o roteiro. Os provedores podem estar sobrecarregados; "
+             "tente de novo em alguns minutos.")
 
 
 # --------------------------------- 2. VOZ ---------------------------------
@@ -286,8 +360,10 @@ def montagem_final(pasta: Path):
 
 # ----------------------------------- MAIN -----------------------------------
 def main():
-    if not GEMINI_API_KEY or not (PIXABAY_API_KEY or PEXELS_API_KEY):
-        sys.exit("Defina GEMINI_API_KEY e também PIXABAY_API_KEY (ou PEXELS_API_KEY).")
+    if not (GEMINI_API_KEY or GROQ_API_KEY):
+        sys.exit("Defina GEMINI_API_KEY e/ou GROQ_API_KEY.")
+    if not (PIXABAY_API_KEY or PEXELS_API_KEY):
+        sys.exit("Defina PIXABAY_API_KEY (ou PEXELS_API_KEY).")
     tema = " ".join(sys.argv[1:]).strip() or input("Tema da receita: ").strip()
 
     print("1/5 Gerando roteiro...")
@@ -331,3 +407,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+       
