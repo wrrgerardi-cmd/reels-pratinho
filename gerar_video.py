@@ -25,6 +25,7 @@ import requests
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
 PEXELS_API_KEY = os.environ.get("PEXELS_API_KEY", "")
 PIXABAY_API_KEY = os.environ.get("PIXABAY_API_KEY", "")
+MODO_VISUAL = os.environ.get("MODO_VISUAL", "foto")  # "foto" (com zoom) ou "video"
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "")  # vazio = escolher automático
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
 GROQ_MODEL = os.environ.get("GROQ_MODEL", "")  # vazio = escolher automático
@@ -44,16 +45,20 @@ Regras:
 - 90 a 130 palavras de narração no total, divididas em 6 a 8 cenas.
 - A primeira cena é um gancho de até 12 palavras.
 - A última cena é um CTA curto (salvar o vídeo e seguir o perfil).
-- Cada cena tem "narracao" (1 ou 2 frases curtas, sem emojis) e "busca"
-  (2 a 4 palavras em INGLÊS para buscar um vídeo vertical de banco de imagens,
-  ex.: "mashed banana bowl").
+- Cada cena tem "narracao" (1 ou 2 frases curtas, sem emojis), "busca" e
+  "busca_alt". A "busca" são 1 a 3 palavras em INGLÊS, concretas e simples,
+  que descrevam o que aparece na imagem e existam num banco de fotos de comida
+  (ex.: "banana", "oatmeal bowl", "pancakes", "fruit skewers", "child eating").
+  Evite termos abstratos. A "busca_alt" é 1 palavra em inglês, mais genérica
+  (ex.: "fruit", "breakfast", "kitchen").
+  A imagem de cada cena deve mostrar o ingrediente ou o prato citado na fala.
 - Não prometa benefícios de saúde nem cura. Inclua uma frase de segurança
   quando fizer sentido (alérgenos, mel antes de 1 ano, risco de engasgo,
   supervisão de um adulto).
 
 Responda SOMENTE com JSON neste formato:
 {"titulo": "...", "legenda": "texto da legenda do post", "hashtags": ["#..."],
- "cenas": [{"narracao": "...", "busca": "..."}]}"""
+ "cenas": [{"narracao": "...", "busca": "...", "busca_alt": "..."}]}"""
 
 
 # ------------------------------ UTILITÁRIOS ------------------------------
@@ -295,6 +300,56 @@ def buscar_clipe(consulta: str, usados: set, destino: Path):
     return buscar_pexels(consulta, usados, destino)
 
 
+def _hits_fotos(q: str, categoria: str, orientacao: str) -> list:
+    params = {"key": PIXABAY_API_KEY, "q": q, "image_type": "photo",
+              "orientation": orientacao, "per_page": 20, "safesearch": "true",
+              "min_height": 900}
+    if categoria:
+        params["category"] = categoria
+    try:
+        r = requests.get("https://pixabay.com/api/", params=params, timeout=30)
+        return r.json().get("hits", []) if r.status_code == 200 else []
+    except (requests.RequestException, ValueError):
+        return []
+
+
+def buscar_foto(cena: dict, usados: set, destino: Path) -> str:
+    busca = cena.get("busca", "")
+    ultima = busca.split()[-1] if busca.split() else ""
+    consultas = []
+    for q in (busca, cena.get("busca_alt", ""), ultima, "healthy food"):
+        if q and q not in consultas:
+            consultas.append(q)
+    for q in consultas:
+        for categoria in ("food", ""):
+            for orientacao in ("vertical", "all"):
+                hits = [h for h in _hits_fotos(q, categoria, orientacao)
+                        if h["id"] not in usados]
+                if not hits:
+                    time.sleep(0.3)
+                    continue
+                h = random.choice(hits[:5])
+                usados.add(h["id"])
+                with requests.get(h["largeImageURL"], timeout=60) as resp:
+                    destino.write_bytes(resp.content)
+                return q
+    sys.exit(f"Nenhuma foto encontrada para: {cena.get('busca')}")
+
+
+def montar_cena_foto(imagem: Path, dur: float, destino: Path, indice: int):
+    n = int(dur * 30) + 2
+    if indice % 2:
+        z = f"1.25-0.25*on/{n}"   # zoom out
+    else:
+        z = f"1+0.25*on/{n}"      # zoom in
+    filtro = (f"scale=1350:2400:force_original_aspect_ratio=increase,"
+              f"crop=1350:2400,"
+              f"zoompan=z='{z}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+              f"d={n}:s={LARGURA}x{ALTURA}:fps=30,setsar=1,format=yuv420p")
+    rodar(["ffmpeg", "-y", "-i", str(imagem), "-vf", filtro, "-t", f"{dur:.3f}",
+           "-an", "-c:v", "libx264", "-preset", "veryfast", str(destino)])
+
+
 def montar_cena(clipe: Path, dur: float, destino: Path):
     filtro = (f"scale={LARGURA}:{ALTURA}:force_original_aspect_ratio=increase,"
               f"crop={LARGURA}:{ALTURA},fps=30,setsar=1")
@@ -373,14 +428,21 @@ def main():
     (pasta / "roteiro.json").write_text(
         json.dumps(roteiro, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    print("2/5 Gerando voz e buscando vídeos...")
+    print("2/5 Gerando voz e buscando imagens...")
     usados, videos, wavs, cenas_palavras = set(), [], [], []
     for i, cena in enumerate(roteiro["cenas"], 1):
         mp3, wav = pasta / f"c{i}.mp3", pasta / f"c{i}.wav"
         dur, palavras = gerar_voz(cena["narracao"], mp3, wav)
-        bruto, cena_mp4 = pasta / f"b{i}.mp4", pasta / f"c{i}.mp4"
-        buscar_clipe(cena["busca"], usados, bruto)
-        montar_cena(bruto, dur, cena_mp4)
+        cena_mp4 = pasta / f"c{i}.mp4"
+        if MODO_VISUAL == "foto" and PIXABAY_API_KEY:
+            bruto = pasta / f"b{i}.jpg"
+            q = buscar_foto(cena, usados, bruto)
+            montar_cena_foto(bruto, dur, cena_mp4, i)
+            print(f"   imagem: '{q}'")
+        else:
+            bruto = pasta / f"b{i}.mp4"
+            buscar_clipe(cena["busca"], usados, bruto)
+            montar_cena(bruto, dur, cena_mp4)
         wavs.append(wav)
         videos.append(cena_mp4)
         cenas_palavras.append((dur, palavras))
@@ -399,7 +461,7 @@ def main():
     texto_post = (f"{roteiro.get('legenda', '')}\n\n"
                   f"{' '.join(roteiro.get('hashtags', []))}\n")
     (pasta / "legenda_post.txt").write_text(texto_post, encoding="utf-8")
-    for tmp in list(pasta.glob("c*.*")) + list(pasta.glob("b*.mp4")):
+    for tmp in list(pasta.glob("c*.*")) + list(pasta.glob("b*.mp4")) + list(pasta.glob("b*.jpg")):
         tmp.unlink()
     print(f"\nPronto! Vídeo: {pasta / 'final.mp4'}")
     print(f"Legenda do post: {pasta / 'legenda_post.txt'}")
@@ -407,4 +469,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-       
