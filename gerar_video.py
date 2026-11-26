@@ -76,24 +76,65 @@ def duracao(arquivo: Path) -> float:
 
 
 # ------------------------------- 1. ROTEIRO -------------------------------
+def _url_gemini(modelo: str) -> str:
+    return (f"https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{modelo}:generateContent?key={GEMINI_API_KEY}")
+
+
+def escolher_modelo() -> str:
+    """Pergunta ao Google quais modelos existem e escolhe um 'flash' atual."""
+    r = requests.get("https://generativelanguage.googleapis.com/v1beta/models",
+                     params={"key": GEMINI_API_KEY, "pageSize": 100}, timeout=30)
+    if r.status_code != 200:
+        print(f"Não consegui listar os modelos ({r.status_code}): {r.text[:200]}")
+        return ""
+    nomes = [m["name"].split("/")[-1] for m in r.json().get("models", [])
+             if "generateContent" in m.get("supportedGenerationMethods", [])]
+    print("Modelos disponíveis:", ", ".join(nomes))
+    if "gemini-flash-latest" in nomes:
+        return "gemini-flash-latest"
+    evitar = ("lite", "image", "tts", "live", "audio", "thinking", "exp",
+              "preview", "vision", "robotics", "computer", "native", "gemma")
+
+    def versao(n):
+        return [float(x) for x in re.findall(r"\d+(?:\.\d+)?", n)]
+
+    bons = [n for n in nomes if "flash" in n and not any(e in n for e in evitar)]
+    if not bons:
+        bons = [n for n in nomes if "flash" in n]
+    return max(bons, key=versao) if bons else ""
+
+
 def gerar_roteiro(tema: str) -> dict:
-    url = (f"https://generativelanguage.googleapis.com/v1beta/models/"
-           f"{GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY}")
+    modelo = GEMINI_MODEL
     corpo = {
         "contents": [{"parts": [{"text": PROMPT.replace("{tema}", tema)}]}],
         "generationConfig": {"responseMimeType": "application/json"},
     }
-    for tentativa in range(3):
-        r = requests.post(url, json=corpo, timeout=90)
+    for tentativa in range(4):
+        r = requests.post(_url_gemini(modelo), json=corpo, timeout=90)
         if r.status_code == 200:
-            texto = r.json()["candidates"][0]["content"]["parts"][0]["text"]
-            texto = re.sub(r"^```(?:json)?|```$", "", texto.strip()).strip()
-            roteiro = json.loads(texto)
-            if roteiro.get("cenas"):
-                return roteiro
-        print(f"Gemini falhou ({r.status_code}), tentando de novo...")
+            try:
+                texto = r.json()["candidates"][0]["content"]["parts"][0]["text"]
+                texto = re.sub(r"^```(?:json)?|```$", "", texto.strip()).strip()
+                roteiro = json.loads(texto)
+                if roteiro.get("cenas"):
+                    print(f"   modelo usado: {modelo}")
+                    return roteiro
+            except (KeyError, IndexError, ValueError):
+                pass
+            print("Resposta do Gemini fora do formato, tentando de novo...")
+        else:
+            print(f"Gemini falhou ({r.status_code}) com o modelo {modelo}: "
+                  f"{r.text[:200]}")
+            if r.status_code == 404:
+                novo = escolher_modelo()
+                if novo and novo != modelo:
+                    print(f"Trocando para o modelo: {novo}")
+                    modelo = novo
+                    continue
         time.sleep(5 * (tentativa + 1))
-    sys.exit("Não consegui gerar o roteiro. Verifique a chave e o nome do modelo.")
+    sys.exit("Não consegui gerar o roteiro. Verifique a chave e o modelo.")
 
 
 # --------------------------------- 2. VOZ ---------------------------------
@@ -289,4 +330,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-       
