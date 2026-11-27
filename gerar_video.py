@@ -30,9 +30,16 @@ MODO_VISUAL = os.environ.get("MODO_VISUAL", "ia")  # "ia", "foto" ou "video"
 HF_TOKEN = os.environ.get("HF_TOKEN", "")  # opcional (plano B de imagens por IA)
 HF_IMAGE_MODEL = os.environ.get("HF_IMAGE_MODEL", "black-forest-labs/FLUX.1-schnell")
 POLLINATIONS_API_KEY = os.environ.get("POLLINATIONS_API_KEY", "")  # opcional
+FALLBACK_FOTO = os.environ.get("FALLBACK_FOTO", "0") == "1"  # foto do Pixabay se a IA falhar
+INTERVALO_IA = float(os.environ.get("INTERVALO_IA", "5"))  # segundos entre pedidos de imagem
+_ultimo_pedido = [0.0]
+CONECTIVOS = {"a", "o", "as", "os", "e", "de", "do", "da", "dos", "das", "um", "uma",
+              "que", "com", "para", "pra", "no", "na", "em", "ou", "se", "sem"}
+CORES_FUNDO = ["FFE9C9", "D9F0D3", "FFD6E0", "D6E6FF", "FFF3B0"]
 ESTILO = ("cute children's picture-book illustration, flat pastel colors, soft rounded "
           "shapes, warm friendly kitchen, simple clean background, vertical 9:16 "
-          "composition, no text, no letters, no words")
+          "composition, one single main subject centered, no people, no hands, "
+          "no text, no letters, no words")
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "")  # vazio = escolher automático
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
 GROQ_MODEL = os.environ.get("GROQ_MODEL", "")  # vazio = escolher automático
@@ -59,10 +66,12 @@ Regras:
   Evite termos abstratos. A "busca_alt" é 1 palavra em inglês, mais genérica
   (ex.: "fruit", "breakfast", "kitchen").
   A imagem de cada cena deve mostrar o ingrediente ou o prato citado na fala.
-- Cada cena também tem "imagem": uma frase em INGLÊS (10 a 25 palavras) descrevendo
-  a ilustração da cena: o objeto principal, a ação e o cenário (ex.: "a smiling
-  yellow banana being mashed in a blue bowl with a fork on a wooden table").
-  Mostre sempre o ingrediente ou a ação citada na fala. Nunca peça texto na imagem.
+- Cada cena também tem "imagem": uma frase curta em INGLÊS (6 a 14 palavras)
+  descrevendo UM único objeto principal, simples e concreto, que apareça na
+  fala (ex.: "golden chicken nuggets on a white plate", "a bowl of mashed
+  banana with a fork"). Não inclua pessoas, crianças, mãos nem vários objetos.
+  A última cena (CTA) usa: "a cute smiling cartoon plate with colorful food".
+  Nunca peça texto na imagem.
 - Não prometa benefícios de saúde nem cura. Inclua uma frase de segurança
   quando fizer sentido (alérgenos, mel antes de 1 ano, risco de engasgo,
   supervisão de um adulto).
@@ -249,6 +258,9 @@ def gerar_voz(texto: str, mp3: Path, wav: Path):
     palavras = asyncio.run(_tts(texto, mp3))
     rodar(["ffmpeg", "-y", "-i", str(mp3), "-ar", "44100", "-ac", "2", str(wav)])
     dur = duracao(wav)
+    tokens = texto.split()
+    if palavras and len(tokens) == len(palavras):  # recupera a pontuação do texto
+        palavras = [(a, b, tok) for (a, b, _), tok in zip(palavras, tokens)]
     if not palavras:  # plano B: distribui as palavras de forma uniforme
         ws = texto.split()
         passo = dur / max(len(ws), 1)
@@ -370,17 +382,22 @@ def _ia_pollinations(prompt: str, seed: int):
               "model": "flux"}
     headers = ({"Authorization": f"Bearer {POLLINATIONS_API_KEY}"}
                if POLLINATIONS_API_KEY else {})
-    for tentativa in range(3):
+    for tentativa in range(4):
+        espera = INTERVALO_IA - (time.time() - _ultimo_pedido[0])
+        if espera > 0:
+            time.sleep(espera)
         try:
             r = requests.get(url, params=params, headers=headers, timeout=(10, 120))
         except requests.RequestException as e:
+            _ultimo_pedido[0] = time.time()
             print(f"   Pollinations: {type(e).__name__}")
-            time.sleep(5)
+            time.sleep(8 * (tentativa + 1))
             continue
+        _ultimo_pedido[0] = time.time()
         if r.status_code == 200 and r.content:
             return r.content
         print(f"   Pollinations: erro {r.status_code}")
-        time.sleep(6 * (tentativa + 1))
+        time.sleep(8 * (tentativa + 1))
     return None
 
 
@@ -415,18 +432,30 @@ def gerar_imagem_ia(cena: dict, base: Path, seed: int):
     return None
 
 
-def montar_cena_foto(imagem: Path, dur: float, destino: Path, indice: int):
+def montar_cena_foto(imagem: Path, dur: float, destino: Path, indice: int,
+                     ia: bool = False):
     n = int(dur * 30) + 2
     if indice % 2:
         z = f"1.25-0.25*on/{n}"   # zoom out
     else:
         z = f"1+0.25*on/{n}"      # zoom in
-    filtro = (f"scale=1350:2400:force_original_aspect_ratio=increase,"
+    # nas imagens de IA, corta a faixa de baixo (onde fica a marca d'água)
+    corte = "crop=iw:trunc(ih*0.88/2)*2:0:0," if ia else ""
+    filtro = (f"{corte}scale=1350:2400:force_original_aspect_ratio=increase,"
               f"crop=1350:2400,"
               f"zoompan=z='{z}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
               f"d={n}:s={LARGURA}x{ALTURA}:fps=30,setsar=1,format=yuv420p")
     rodar(["ffmpeg", "-y", "-i", str(imagem), "-vf", filtro, "-t", f"{dur:.3f}",
            "-an", "-c:v", "libx264", "-preset", "veryfast", str(destino)])
+
+
+def montar_cena_cor(dur: float, destino: Path, indice: int):
+    """Fundo pastel simples, usado quando não foi possível gerar a imagem."""
+    cor = CORES_FUNDO[indice % len(CORES_FUNDO)]
+    rodar(["ffmpeg", "-y", "-f", "lavfi", "-i",
+           f"color=c=0x{cor}:s={LARGURA}x{ALTURA}:r=30:d={dur:.3f}",
+           "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+           str(destino)])
 
 
 def montar_cena(clipe: Path, dur: float, destino: Path):
@@ -441,6 +470,26 @@ def montar_cena(clipe: Path, dur: float, destino: Path):
 def _t(seg: float) -> str:
     h, m, s = int(seg // 3600), int(seg % 3600 // 60), seg % 60
     return f"{h}:{m:02d}:{s:05.2f}"
+
+
+def _agrupar(palavras, maximo: int = PALAVRAS_POR_LEGENDA):
+    """Agrupa palavras em legendas curtas, quebrando em pontuação e pausas."""
+    grupos, atual = [], []
+    for p in palavras:
+        if atual and p[0] - atual[-1][1] > 0.35:
+            grupos.append(atual)
+            atual = []
+        atual.append(p)
+        fim_frase = p[2].rstrip("\"»”)").endswith((",", ".", "!", "?", ";", ":", "…"))
+        palavra = re.sub(r"\W+", "", p[2]).lower()
+        if (len(atual) == maximo and not fim_frase and palavra in CONECTIVOS):
+            continue  # não termina a legenda em "de", "e", "o"... (aceita 1 a mais)
+        if len(atual) >= maximo or fim_frase:
+            grupos.append(atual)
+            atual = []
+    if atual:
+        grupos.append(atual)
+    return grupos
 
 
 def gerar_ass(cenas_palavras, destino: Path):
@@ -459,12 +508,12 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     linhas = []
     offset = 0.0
     for dur, palavras in cenas_palavras:
-        grupos = [palavras[i:i + PALAVRAS_POR_LEGENDA]
-                  for i in range(0, len(palavras), PALAVRAS_POR_LEGENDA)]
+        grupos = _agrupar(palavras)
         for i, g in enumerate(grupos):
             ini = offset + g[0][0]
-            fim = offset + (grupos[i + 1][0][0] if i + 1 < len(grupos) else dur)
-            texto = " ".join(p[2] for p in g).upper()
+            prox = grupos[i + 1][0][0] if i + 1 < len(grupos) else dur
+            fim = offset + min(prox, g[-1][1] + 0.4)
+            texto = " ".join(re.sub(r"[.,;:…]+$", "", p[2]) for p in g).upper()
             linhas.append(f"Dialogue: 0,{_t(ini)},{_t(fim)},Default,,0,0,0,,{texto}")
         offset += dur
     destino.write_text(cab + "\n".join(linhas), encoding="utf-8")
@@ -518,13 +567,15 @@ def main():
             bruto = gerar_imagem_ia(cena, pasta / f"b{i}", random.randint(1, 99999))
             if bruto:
                 print("   imagem: ilustração por IA")
-            elif PIXABAY_API_KEY:
+                montar_cena_foto(bruto, dur, cena_mp4, i, ia=True)
+            elif FALLBACK_FOTO and PIXABAY_API_KEY:
                 print("   IA indisponível, usando foto do Pixabay")
                 bruto = pasta / f"b{i}.jpg"
                 buscar_foto(cena, usados, bruto)
+                montar_cena_foto(bruto, dur, cena_mp4, i)
             else:
-                sys.exit("Não consegui gerar a imagem por IA (e não há chave do Pixabay).")
-            montar_cena_foto(bruto, dur, cena_mp4, i)
+                print("   IA indisponível, usando fundo simples")
+                montar_cena_cor(dur, cena_mp4, i)
         elif MODO_VISUAL == "foto" and PIXABAY_API_KEY:
             bruto = pasta / f"b{i}.jpg"
             q = buscar_foto(cena, usados, bruto)
