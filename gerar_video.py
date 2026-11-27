@@ -482,4 +482,81 @@ def montagem_final(pasta: Path):
     if MUSICA.exists():
         cmd += ["-stream_loop", "-1", "-i", str(MUSICA.resolve())]
         fc = ("[0:v]ass=legenda.ass[v];[1:a]volume=1.0[n];[2:a]volume=0.08[m];"
-              "[n][m]amix=inputs=2:duration=first:dropout_trans
+              "[n][m]amix=inputs=2:duration=first:dropout_transition=0[a]")
+    else:
+        fc = "[0:v]ass=legenda.ass[v];[1:a]anull[a]"
+    cmd += ["-filter_complex", fc, "-map", "[v]", "-map", "[a]",
+            "-c:v", "libx264", "-preset", "medium", "-crf", "20",
+            "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k",
+            "-shortest", "final.mp4"]
+    rodar(cmd, cwd=pasta)
+
+
+# ----------------------------------- MAIN -----------------------------------
+def main():
+    if not (GEMINI_API_KEY or GROQ_API_KEY):
+        sys.exit("Defina GEMINI_API_KEY e/ou GROQ_API_KEY.")
+    if MODO_VISUAL != "ia" and not (PIXABAY_API_KEY or PEXELS_API_KEY):
+        sys.exit("Defina PIXABAY_API_KEY (ou PEXELS_API_KEY).")
+    tema = " ".join(sys.argv[1:]).strip() or input("Tema da receita: ").strip()
+
+    print("1/5 Gerando roteiro...")
+    roteiro = gerar_roteiro(tema)
+    pasta = SAIDA / f"{slug(tema)}_{time.strftime('%Y%m%d_%H%M%S')}"
+    pasta.mkdir(parents=True, exist_ok=True)
+    (pasta / "roteiro.json").write_text(
+        json.dumps(roteiro, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    print("2/5 Gerando voz e buscando imagens...")
+    usados, videos, wavs, cenas_palavras = set(), [], [], []
+    for i, cena in enumerate(roteiro["cenas"], 1):
+        mp3, wav = pasta / f"c{i}.mp3", pasta / f"c{i}.wav"
+        dur, palavras = gerar_voz(cena["narracao"], mp3, wav)
+        cena_mp4 = pasta / f"c{i}.mp4"
+        bruto = None
+        if MODO_VISUAL == "ia":
+            bruto = gerar_imagem_ia(cena, pasta / f"b{i}", random.randint(1, 99999))
+            if bruto:
+                print("   imagem: ilustração por IA")
+            elif PIXABAY_API_KEY:
+                print("   IA indisponível, usando foto do Pixabay")
+                bruto = pasta / f"b{i}.jpg"
+                buscar_foto(cena, usados, bruto)
+            else:
+                sys.exit("Não consegui gerar a imagem por IA (e não há chave do Pixabay).")
+            montar_cena_foto(bruto, dur, cena_mp4, i)
+        elif MODO_VISUAL == "foto" and PIXABAY_API_KEY:
+            bruto = pasta / f"b{i}.jpg"
+            q = buscar_foto(cena, usados, bruto)
+            montar_cena_foto(bruto, dur, cena_mp4, i)
+            print(f"   imagem: '{q}'")
+        else:
+            bruto = pasta / f"b{i}.mp4"
+            buscar_clipe(cena["busca"], usados, bruto)
+            montar_cena(bruto, dur, cena_mp4)
+        wavs.append(wav)
+        videos.append(cena_mp4)
+        cenas_palavras.append((dur, palavras))
+        print(f"   cena {i}/{len(roteiro['cenas'])} ok ({dur:.1f}s)")
+
+    print("3/5 Gerando legendas...")
+    gerar_ass(cenas_palavras, pasta / "legenda.ass")
+
+    print("4/5 Juntando cenas e áudio...")
+    concatenar(videos, pasta / "videos.txt", pasta / "video.mp4", pasta)
+    concatenar(wavs, pasta / "audios.txt", pasta / "narracao.wav", pasta)
+
+    print("5/5 Renderizando vídeo final...")
+    montagem_final(pasta)
+
+    texto_post = (f"{roteiro.get('legenda', '')}\n\n"
+                  f"{' '.join(roteiro.get('hashtags', []))}\n")
+    (pasta / "legenda_post.txt").write_text(texto_post, encoding="utf-8")
+    for tmp in list(pasta.glob("c*.*")) + list(pasta.glob("b[0-9]*.*")):
+        tmp.unlink()
+    print(f"\nPronto! Vídeo: {pasta / 'final.mp4'}")
+    print(f"Legenda do post: {pasta / 'legenda_post.txt'}")
+
+
+if __name__ == "__main__":
+    main()
