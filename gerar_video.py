@@ -16,6 +16,7 @@ import subprocess
 import sys
 import time
 import unicodedata
+import urllib.parse
 from pathlib import Path
 
 import edge_tts
@@ -25,7 +26,13 @@ import requests
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
 PEXELS_API_KEY = os.environ.get("PEXELS_API_KEY", "")
 PIXABAY_API_KEY = os.environ.get("PIXABAY_API_KEY", "")
-MODO_VISUAL = os.environ.get("MODO_VISUAL", "foto")  # "foto" (com zoom) ou "video"
+MODO_VISUAL = os.environ.get("MODO_VISUAL", "ia")  # "ia", "foto" ou "video"
+HF_TOKEN = os.environ.get("HF_TOKEN", "")  # opcional (plano B de imagens por IA)
+HF_IMAGE_MODEL = os.environ.get("HF_IMAGE_MODEL", "black-forest-labs/FLUX.1-schnell")
+POLLINATIONS_API_KEY = os.environ.get("POLLINATIONS_API_KEY", "")  # opcional
+ESTILO = ("cute children's picture-book illustration, flat pastel colors, soft rounded "
+          "shapes, warm friendly kitchen, simple clean background, vertical 9:16 "
+          "composition, no text, no letters, no words")
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "")  # vazio = escolher automático
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
 GROQ_MODEL = os.environ.get("GROQ_MODEL", "")  # vazio = escolher automático
@@ -52,13 +59,17 @@ Regras:
   Evite termos abstratos. A "busca_alt" é 1 palavra em inglês, mais genérica
   (ex.: "fruit", "breakfast", "kitchen").
   A imagem de cada cena deve mostrar o ingrediente ou o prato citado na fala.
+- Cada cena também tem "imagem": uma frase em INGLÊS (10 a 25 palavras) descrevendo
+  a ilustração da cena: o objeto principal, a ação e o cenário (ex.: "a smiling
+  yellow banana being mashed in a blue bowl with a fork on a wooden table").
+  Mostre sempre o ingrediente ou a ação citada na fala. Nunca peça texto na imagem.
 - Não prometa benefícios de saúde nem cura. Inclua uma frase de segurança
   quando fizer sentido (alérgenos, mel antes de 1 ano, risco de engasgo,
   supervisão de um adulto).
 
 Responda SOMENTE com JSON neste formato:
 {"titulo": "...", "legenda": "texto da legenda do post", "hashtags": ["#..."],
- "cenas": [{"narracao": "...", "busca": "...", "busca_alt": "..."}]}"""
+ "cenas": [{"narracao": "...", "imagem": "...", "busca": "...", "busca_alt": "..."}]}"""
 
 
 # ------------------------------ UTILITÁRIOS ------------------------------
@@ -336,6 +347,74 @@ def buscar_foto(cena: dict, usados: set, destino: Path) -> str:
     sys.exit(f"Nenhuma foto encontrada para: {cena.get('busca')}")
 
 
+def _salvar_imagem(dados: bytes, base: Path):
+    """Confere se são bytes de imagem de verdade e salva com a extensão certa."""
+    if len(dados) < 5000:
+        return None
+    if dados[:3] == b"\xff\xd8\xff":
+        ext = ".jpg"
+    elif dados[:8] == b"\x89PNG\r\n\x1a\n":
+        ext = ".png"
+    elif dados[:4] == b"RIFF" and dados[8:12] == b"WEBP":
+        ext = ".webp"
+    else:
+        return None
+    destino = base.with_suffix(ext)
+    destino.write_bytes(dados)
+    return destino
+
+
+def _ia_pollinations(prompt: str, seed: int):
+    url = "https://image.pollinations.ai/prompt/" + urllib.parse.quote(prompt)
+    params = {"width": 1024, "height": 1792, "seed": seed, "nologo": "true",
+              "model": "flux"}
+    headers = ({"Authorization": f"Bearer {POLLINATIONS_API_KEY}"}
+               if POLLINATIONS_API_KEY else {})
+    for tentativa in range(3):
+        try:
+            r = requests.get(url, params=params, headers=headers, timeout=(10, 120))
+        except requests.RequestException as e:
+            print(f"   Pollinations: {type(e).__name__}")
+            time.sleep(5)
+            continue
+        if r.status_code == 200 and r.content:
+            return r.content
+        print(f"   Pollinations: erro {r.status_code}")
+        time.sleep(6 * (tentativa + 1))
+    return None
+
+
+def _ia_huggingface(prompt: str):
+    if not HF_TOKEN:
+        return None
+    url = f"https://router.huggingface.co/hf-inference/models/{HF_IMAGE_MODEL}"
+    try:
+        r = requests.post(url, headers={"Authorization": f"Bearer {HF_TOKEN}"},
+                          json={"inputs": prompt,
+                                "parameters": {"width": 768, "height": 1344}},
+                          timeout=(10, 180))
+    except requests.RequestException as e:
+        print(f"   HuggingFace: {type(e).__name__}")
+        return None
+    if r.status_code == 200:
+        return r.content
+    print(f"   HuggingFace: erro {r.status_code} - {r.text[:120]!r}")
+    return None
+
+
+def gerar_imagem_ia(cena: dict, base: Path, seed: int):
+    assunto = cena.get("imagem") or cena.get("busca") or "healthy kids food"
+    prompt = f"{assunto}. {ESTILO}"
+    for fonte in (lambda: _ia_pollinations(prompt, seed),
+                  lambda: _ia_huggingface(prompt)):
+        dados = fonte()
+        if dados:
+            arquivo = _salvar_imagem(dados, base)
+            if arquivo:
+                return arquivo
+    return None
+
+
 def montar_cena_foto(imagem: Path, dur: float, destino: Path, indice: int):
     n = int(dur * 30) + 2
     if indice % 2:
@@ -403,69 +482,4 @@ def montagem_final(pasta: Path):
     if MUSICA.exists():
         cmd += ["-stream_loop", "-1", "-i", str(MUSICA.resolve())]
         fc = ("[0:v]ass=legenda.ass[v];[1:a]volume=1.0[n];[2:a]volume=0.08[m];"
-              "[n][m]amix=inputs=2:duration=first:dropout_transition=0[a]")
-    else:
-        fc = "[0:v]ass=legenda.ass[v];[1:a]anull[a]"
-    cmd += ["-filter_complex", fc, "-map", "[v]", "-map", "[a]",
-            "-c:v", "libx264", "-preset", "medium", "-crf", "20",
-            "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k",
-            "-shortest", "final.mp4"]
-    rodar(cmd, cwd=pasta)
-
-
-# ----------------------------------- MAIN -----------------------------------
-def main():
-    if not (GEMINI_API_KEY or GROQ_API_KEY):
-        sys.exit("Defina GEMINI_API_KEY e/ou GROQ_API_KEY.")
-    if not (PIXABAY_API_KEY or PEXELS_API_KEY):
-        sys.exit("Defina PIXABAY_API_KEY (ou PEXELS_API_KEY).")
-    tema = " ".join(sys.argv[1:]).strip() or input("Tema da receita: ").strip()
-
-    print("1/5 Gerando roteiro...")
-    roteiro = gerar_roteiro(tema)
-    pasta = SAIDA / f"{slug(tema)}_{time.strftime('%Y%m%d_%H%M%S')}"
-    pasta.mkdir(parents=True, exist_ok=True)
-    (pasta / "roteiro.json").write_text(
-        json.dumps(roteiro, ensure_ascii=False, indent=2), encoding="utf-8")
-
-    print("2/5 Gerando voz e buscando imagens...")
-    usados, videos, wavs, cenas_palavras = set(), [], [], []
-    for i, cena in enumerate(roteiro["cenas"], 1):
-        mp3, wav = pasta / f"c{i}.mp3", pasta / f"c{i}.wav"
-        dur, palavras = gerar_voz(cena["narracao"], mp3, wav)
-        cena_mp4 = pasta / f"c{i}.mp4"
-        if MODO_VISUAL == "foto" and PIXABAY_API_KEY:
-            bruto = pasta / f"b{i}.jpg"
-            q = buscar_foto(cena, usados, bruto)
-            montar_cena_foto(bruto, dur, cena_mp4, i)
-            print(f"   imagem: '{q}'")
-        else:
-            bruto = pasta / f"b{i}.mp4"
-            buscar_clipe(cena["busca"], usados, bruto)
-            montar_cena(bruto, dur, cena_mp4)
-        wavs.append(wav)
-        videos.append(cena_mp4)
-        cenas_palavras.append((dur, palavras))
-        print(f"   cena {i}/{len(roteiro['cenas'])} ok ({dur:.1f}s)")
-
-    print("3/5 Gerando legendas...")
-    gerar_ass(cenas_palavras, pasta / "legenda.ass")
-
-    print("4/5 Juntando cenas e áudio...")
-    concatenar(videos, pasta / "videos.txt", pasta / "video.mp4", pasta)
-    concatenar(wavs, pasta / "audios.txt", pasta / "narracao.wav", pasta)
-
-    print("5/5 Renderizando vídeo final...")
-    montagem_final(pasta)
-
-    texto_post = (f"{roteiro.get('legenda', '')}\n\n"
-                  f"{' '.join(roteiro.get('hashtags', []))}\n")
-    (pasta / "legenda_post.txt").write_text(texto_post, encoding="utf-8")
-    for tmp in list(pasta.glob("c*.*")) + list(pasta.glob("b*.mp4")) + list(pasta.glob("b*.jpg")):
-        tmp.unlink()
-    print(f"\nPronto! Vídeo: {pasta / 'final.mp4'}")
-    print(f"Legenda do post: {pasta / 'legenda_post.txt'}")
-
-
-if __name__ == "__main__":
-    main()
+              "[n][m]amix=inputs=2:duration=first:dropout_trans
