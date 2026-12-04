@@ -1,0 +1,41 @@
+name: Montar vídeo
+
+on:
+  workflow_dispatch:
+    inputs:
+      pasta:
+        description: "Nome da pasta do projeto no repositório (ex.: meu_video)"
+        required: true
+        default: meu_video
+        type: string
+
+jobs:
+  montar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Instalar FFmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+
+      - name: Instalar bibliotecas
+        run: pip install -r requirements.txt
+
+      - name: Montar vídeo
+        env:
+          PASTA: ${{ inputs.pasta }}
+        run: python montar_video.py "$PASTA"
+
+      - name: Salvar resultado
+        uses: actions/upload-artifact@v4
+        with:
+          name: video
+          path: |
+            saida/*/final.mp4
+            saida/*/legenda_post.txt
+          retention-days: 14
