@@ -1,3 +1,4 @@
+
 #!/usr/bin/env python3
 """Gerador de Reels do Pratinho Feliz.
 
@@ -26,8 +27,9 @@ import requests
 
 # Configurações
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
-GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
 POLLINATIONS_API_KEY = os.getenv("POLLINATIONS_API_KEY", "")
 HF_TOKEN = os.getenv("HF_TOKEN", "")
 HF_IMAGE_MODEL = os.getenv("HF_IMAGE_MODEL", "black-forest-labs/FLUX.1-schnell")
@@ -118,8 +120,10 @@ def gerar_roteiro(tema):
 
     if GEMINI_API_KEY:
         try:
-            url = ("https://generativelanguage.googleapis.com/v1beta/models/"
-                   "gemini-2.5-flash:generateContent")
+            url = (
+                "https://generativelanguage.googleapis.com/v1beta/models/"
+                f"{GEMINI_MODEL}:generateContent"
+            )
             resp = requests.post(
                 url, params={"key": GEMINI_API_KEY},
                 json={
@@ -131,7 +135,10 @@ def gerar_roteiro(tema):
                 txt = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
                 candidatos.append(("Gemini", extrair_json(txt)))
             else:
-                print(f"Gemini respondeu com HTTP {resp.status_code}.")
+                print(
+                    f"Gemini respondeu com HTTP {resp.status_code}: "
+                    f"{resp.text[:1000]}"
+                )
         except (requests.RequestException, KeyError, IndexError, ValueError) as e:
             print(f"Falha no Gemini: {type(e).__name__}")
 
@@ -151,7 +158,10 @@ def gerar_roteiro(tema):
                 txt = resp.json()["choices"][0]["message"]["content"]
                 candidatos.append(("Groq", extrair_json(txt)))
             else:
-                print(f"Groq respondeu com HTTP {resp.status_code}.")
+                print(
+                    f"Groq respondeu com HTTP {resp.status_code}: "
+                    f"{resp.text[:1000]}"
+                )
         except (requests.RequestException, KeyError, IndexError, ValueError) as e:
             print(f"Falha no Groq: {type(e).__name__}")
 
@@ -435,3 +445,4 @@ if __name__ == "__main__":
     except (RuntimeError, OSError, ValueError) as erro:
         print(f"\nERRO: {erro}", file=sys.stderr)
         raise SystemExit(1)
+              
