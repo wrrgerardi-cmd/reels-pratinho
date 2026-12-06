@@ -67,8 +67,8 @@ Regras:
   para bebês sem ressalvas.
 
 Responda somente JSON:
-{"titulo":"...","legenda":"...","hashtags":["#..."],
- "cenas":[{"narracao":"...","imagem":"...","busca":"...","busca_alt":"..."}]}
+{{"titulo":"...","legenda":"...","hashtags":["#..."],
+ "cenas":[{{"narracao":"...","imagem":"...","busca":"...","busca_alt":"..."}}]}}
 """
 
 
