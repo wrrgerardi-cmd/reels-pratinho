@@ -335,21 +335,26 @@ def criar_legendas(roteiro, duracoes, destino):
     destino.write_text("\n".join(linhas) + "\n", encoding="utf-8")
 
 
+
 def montar_final(pasta, quantidade):
     lista = pasta / "lista.txt"
     lista.write_text(
         "".join(f"file 'cena_{i}.mp4'\n" for i in range(1, quantidade + 1)),
         encoding="utf-8",
     )
+
+    # Como o FFmpeg já executa dentro da pasta do vídeo,
+    # usamos apenas os nomes dos arquivos, sem repetir o caminho.
     rodar([
-        "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(lista),
-        "-c", "copy", str(pasta / "video_sem_legenda.mp4"),
+        "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", lista.name,
+        "-c", "copy", "video_sem_legenda.mp4",
     ], cwd=pasta)
 
     cmd = [
-        "ffmpeg", "-y", "-i", str(pasta / "video_sem_legenda.mp4"),
-        "-i", str(pasta / "narracao.wav"),
+        "ffmpeg", "-y", "-i", "video_sem_legenda.mp4",
+        "-i", "narracao.wav",
     ]
+
     if MUSICA.exists():
         cmd += ["-stream_loop", "-1", "-i", str(MUSICA.resolve())]
         filtro = (
@@ -358,13 +363,16 @@ def montar_final(pasta, quantidade):
         )
     else:
         filtro = "[0:v]ass=legenda.ass[v];[1:a]anull[a]"
+
     cmd += [
         "-filter_complex", filtro, "-map", "[v]", "-map", "[a]",
         "-c:v", "libx264", "-preset", "medium", "-crf", "20",
         "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k",
-        "-shortest", str(pasta / "final.mp4"),
+        "-shortest", "final.mp4",
     ]
+
     rodar(cmd, cwd=pasta)
+
 
 
 def main():
