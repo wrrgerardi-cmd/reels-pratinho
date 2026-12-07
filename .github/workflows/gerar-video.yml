@@ -34,6 +34,7 @@ jobs:
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           POLLINATIONS_API_KEY: ${{ secrets.POLLINATIONS_API_KEY }}
+          FALLBACK_FOTO: "1"
           TEMA_INFORMADO: ${{ inputs.tema }}
         run: |
           TEMA="$TEMA_INFORMADO"
