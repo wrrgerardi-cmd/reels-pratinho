@@ -1,4 +1,3 @@
-
 #!/usr/bin/env python3
 """Gerador de Reels do Pratinho Feliz.
 
@@ -12,6 +11,7 @@ Opcional:
   FALLBACK_FOTO=1 (permite foto do Pixabay se a IA falhar)
 """
 import asyncio
+import io
 import json
 import os
 import random
@@ -24,6 +24,7 @@ from pathlib import Path
 
 import edge_tts
 import requests
+from PIL import Image
 
 # Configurações
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
@@ -42,6 +43,8 @@ SAIDA = Path("saida")
 MUSICA = Path("musica.mp3")
 W, H = 1080, 1920
 ULTIMO_PEDIDO_IA = 0.0
+POLLINATIONS_MODELO = os.getenv("POLLINATIONS_MODEL", "flux")
+POLLINATIONS_INDISPONIVEL = False
 
 ESTILO = (
     "cute children's picture-book illustration, flat pastel colors, soft rounded "
@@ -61,8 +64,10 @@ Regras:
 - Cada cena deve ter os campos "narracao", "imagem", "busca" e "busca_alt".
 - "imagem": descrição em inglês de 6 a 14 palavras, concreta, de um único prato
   ou ingrediente que apareça na fala. Sem pessoas, mãos ou texto.
-- "busca": 1 a 3 palavras em inglês para procurar uma foto de comida.
-- "busca_alt": uma palavra genérica em inglês.
+- "busca": 3 a 6 palavras em inglês, incluindo o alimento ou prato específico.
+- "busca_alt": 3 a 6 palavras em inglês, sinônimos específicos do mesmo assunto.
+- Nunca use buscas genéricas como healthy food, meal ou food.
+- Para gancho e encerramento, descreva o prato final da receita; mantém os ingredientes coerentes.
 - Não prometa benefícios de saúde ou cura. Inclua avisos de segurança quando
   forem pertinentes (idade, alergênicos, risco de engasgo e supervisão).
 - Não invente recomendações nutricionais nem indique alimentos inadequados
@@ -205,37 +210,51 @@ def salvar_imagem(dados, destino_base):
         ext = ".webp"
     else:
         return None
+    try:
+        with Image.open(io.BytesIO(dados)) as img:
+            img.verify()
+        with Image.open(io.BytesIO(dados)) as img:
+            img.load()
+            if min(img.size) < 256:
+                return None
+    except (OSError, ValueError, Image.DecompressionBombError):
+        return None
     destino = destino_base.with_suffix(ext)
     destino.write_bytes(dados)
     return destino
 
 
 def imagem_ia(cena, destino_base, seed):
-    global ULTIMO_PEDIDO_IA
+    global ULTIMO_PEDIDO_IA, POLLINATIONS_INDISPONIVEL
     assunto = cena["imagem"]
     prompt = f"{assunto}. {ESTILO}"
-    url = "https://image.pollinations.ai/prompt/" + urllib.parse.quote(prompt)
-    espera = max(0, 5 - (time.time() - ULTIMO_PEDIDO_IA))
-    if espera:
-        time.sleep(espera)
-    try:
-        r = requests.get(
-            url,
-            params={"width": 1024, "height": 1792, "seed": seed,
-                    "nologo": "true", "model": "flux"},
-            headers=({"Authorization": f"Bearer {POLLINATIONS_API_KEY}"}
-                     if POLLINATIONS_API_KEY else {}),
-            timeout=(15, 150),
-        )
-        ULTIMO_PEDIDO_IA = time.time()
-        if r.ok:
-            imagem = salvar_imagem(r.content, destino_base)
-            if imagem:
-                return imagem
-        print(f"Pollinations não entregou imagem válida (HTTP {r.status_code}).")
-    except requests.RequestException as e:
-        ULTIMO_PEDIDO_IA = time.time()
-        print(f"Falha no Pollinations: {type(e).__name__}")
+    url = "https://gen.pollinations.ai/image/" + urllib.parse.quote(prompt, safe="")
+    if not POLLINATIONS_INDISPONIVEL:
+        espera = max(0, 5 - (time.time() - ULTIMO_PEDIDO_IA))
+        if espera:
+            time.sleep(espera)
+        try:
+            r = requests.get(
+                url,
+                params={"width": 1024, "height": 1792, "seed": seed,
+                        "model": POLLINATIONS_MODELO},
+                headers=({"Authorization": f"Bearer {POLLINATIONS_API_KEY}"}
+                         if POLLINATIONS_API_KEY else {}),
+                timeout=(15, 150),
+            )
+            ULTIMO_PEDIDO_IA = time.time()
+            if r.ok:
+                imagem = salvar_imagem(r.content, destino_base)
+                if imagem:
+                    print("   Provedor: Pollinations.")
+                    return imagem
+            print(f"Pollinations não entregou imagem válida (HTTP {r.status_code}).")
+            if r.status_code in (401, 402, 403):
+                POLLINATIONS_INDISPONIVEL = True
+                print("   Pollinations indisponível nesta execução; confira autenticação e créditos.")
+        except requests.RequestException as e:
+            ULTIMO_PEDIDO_IA = time.time()
+            print(f"Falha no Pollinations: {type(e).__name__}")
 
     if HF_TOKEN:
         try:
@@ -248,6 +267,7 @@ def imagem_ia(cena, destino_base, seed):
             if r.ok:
                 imagem = salvar_imagem(r.content, destino_base)
                 if imagem:
+                    print("   Provedor: Hugging Face.")
                     return imagem
             print(f"Hugging Face não entregou imagem válida (HTTP {r.status_code}).")
         except requests.RequestException as e:
@@ -255,30 +275,86 @@ def imagem_ia(cena, destino_base, seed):
     return None
 
 
+# Termos genéricos não contam como evidência de relevância.
+TERMOS_GENERICOS = set("""
+a an the of and with on in at for to from is are photo photograph image picture
+food foods healthy fresh delicious tasty meal meals snack snacks breakfast lunch
+dinner recipe recipes kitchen table plate bowl serving background close up
+homemade simple easy colorful organic natural sweet cooked baked raw ripe
+""".split())
+
+
+def palavras_relevantes(texto):
+    """Normaliza termos em inglês; ignora palavras genéricas e plurais comuns."""
+    termos = set()
+    for palavra in re.findall(r"[a-z]+", texto.lower()):
+        if palavra in TERMOS_GENERICOS or len(palavra) < 3:
+            continue
+        if palavra.endswith("ies") and len(palavra) > 4:
+            palavra = palavra[:-3] + "y"
+        elif palavra.endswith("s") and not palavra.endswith(("ss", "us", "is")):
+            palavra = palavra[:-1]
+        if palavra not in TERMOS_GENERICOS:
+            termos.add(palavra)
+    return termos
+
+
 def foto_pixabay(cena, destino):
     if not PIXABAY_API_KEY:
         return None
-    consultas = [cena["busca"], cena["busca_alt"], "healthy food"]
+    # A consulta alternativa não pode abandonar o assunto da descrição visual.
+    referencia = palavras_relevantes(cena["imagem"])
+    principal = palavras_relevantes(cena["busca"])
+    if not referencia or not principal:
+        return None
+    candidatos = {}
+    consultas = dict.fromkeys((cena["busca"], cena["busca_alt"]))
     for consulta in consultas:
+        termos = palavras_relevantes(consulta)
+        if not termos or not (termos & referencia) or not (termos & principal):
+            continue
         try:
             r = requests.get(
                 "https://pixabay.com/api/",
                 params={
                     "key": PIXABAY_API_KEY, "q": consulta, "image_type": "photo",
-                    "orientation": "vertical", "per_page": 20, "safesearch": "true",
+                    "orientation": "vertical", "per_page": 30, "safesearch": "true",
                 }, timeout=30,
             )
             if not r.ok:
+                print(f"   Pixabay: HTTP {r.status_code}.")
                 continue
-            hits = r.json().get("hits", [])
-            if hits:
-                escolha = random.choice(hits[: min(5, len(hits))])
-                img = requests.get(escolha["largeImageURL"], timeout=60)
-                if img.ok:
-                    destino.write_bytes(img.content)
-                    return destino
+            for hit in r.json().get("hits", []):
+                tags = palavras_relevantes(hit.get("tags", ""))
+                comuns = tags & principal
+                if not comuns or not (tags & referencia):
+                    continue
+                nota = len(comuns) / len(principal)
+                # Exige ao menos dois termos quando a busca tem dois ou mais.
+                if nota < 0.30 or len(comuns) < min(2, len(principal)):
+                    continue
+                url = hit.get("largeImageURL")
+                if not url:
+                    continue
+                pontos = (nota, len(tags & referencia))
+                if url not in candidatos or pontos > candidatos[url][0]:
+                    candidatos[url] = (pontos, hit)
         except (requests.RequestException, ValueError, KeyError):
             continue
+
+    for url, (pontos, hit) in sorted(
+        candidatos.items(), key=lambda item: item[1][0], reverse=True
+    ):
+        try:
+            img = requests.get(url, timeout=60)
+            if img.ok:
+                salvo = salvar_imagem(img.content, destino)
+                if salvo:
+                    print(f"   Pixabay: correspondência {pontos[0]:.0%}; ID {hit.get('id', '?')}.")
+                    return salvo
+        except requests.RequestException:
+            continue
+    print("   Pixabay: nenhuma fotografia suficientemente relevante.")
     return None
 
 
@@ -453,4 +529,3 @@ if __name__ == "__main__":
     except (RuntimeError, OSError, ValueError) as erro:
         print(f"\nERRO: {erro}", file=sys.stderr)
         raise SystemExit(1)
-              
