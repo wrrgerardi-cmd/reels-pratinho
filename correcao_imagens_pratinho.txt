@@ -1,0 +1,120 @@
+CORREÇÃO DO GERADOR DE IMAGENS — PRATINHO FELIZ
+
+O acesso de escrita ao GitHub foi recusado pela integração (erro 403), então este arquivo traz as alterações prontas para aplicar manualmente na branch:
+melhoria/roteiros-curtos-e-documentacao
+
+1) No texto PROMPT, substitua estas duas linhas:
+- "busca": 1 a 3 palavras em inglês para procurar uma foto de comida.
+- "busca_alt": uma palavra genérica em inglês.
+
+Por estas:
+- "busca": expressão específica em inglês, com 3 a 6 palavras, descrevendo
+  exatamente o prato ou ingrediente da cena.
+- "busca_alt": sinônimo específico em inglês do mesmo prato/ingrediente; nunca
+  use termos genéricos como "healthy food", "food" ou "breakfast".
+- As imagens de cada cena devem corresponder literalmente ao alimento citado
+  na narração. Não misture pratos diferentes.
+
+2) No gerar_video.py, substitua a função foto_pixabay() inteira e acrescente
+a função palavras_relevantes() imediatamente antes dela, usando o código abaixo.
+
+
+def palavras_relevantes(texto):
+    """Extrai palavras úteis para comparar a descrição com as tags da foto."""
+    ignorar = {
+        "the", "and", "with", "for", "from", "into", "over", "under",
+        "one", "single", "main", "subject", "centered", "fresh", "tasty",
+        "delicious", "food", "healthy", "recipe", "photo", "image",
+    }
+    palavras = re.findall(r"[a-z]+", texto.lower())
+    return {p for p in palavras if len(p) > 2 and p not in ignorar}
+
+
+def foto_pixabay(cena, destino):
+    """Busca fotos específicas e rejeita resultados com pouca relação com a cena."""
+    if not PIXABAY_API_KEY:
+        return None
+
+    descricao = cena.get("imagem", "")
+    busca = cena.get("busca", "")
+    busca_alt = cena.get("busca_alt", "")
+    alvo = palavras_relevantes(f"{descricao} {busca}")
+    if not alvo:
+        print("   Pixabay ignorado: descrição da cena não contém termos específicos.")
+        return None
+
+    consultas = []
+    for consulta in (busca, descricao, busca_alt):
+        consulta = " ".join(consulta.split()).strip()
+        if consulta and consulta.lower() not in [q.lower() for q in consultas]:
+            consultas.append(consulta)
+
+    candidatos = {}
+    for consulta in consultas:
+        try:
+            r = requests.get(
+                "https://pixabay.com/api/",
+                params={
+                    "key": PIXABAY_API_KEY,
+                    "q": consulta,
+                    "image_type": "photo",
+                    "orientation": "vertical",
+                    "per_page": 50,
+                    "safesearch": "true",
+                },
+                timeout=30,
+            )
+            if not r.ok:
+                print(f"   Pixabay: busca recusada (HTTP {r.status_code}).")
+                continue
+
+            for hit in r.json().get("hits", []):
+                tags = palavras_relevantes(hit.get("tags", ""))
+                correspondentes = alvo.intersection(tags)
+                proporcao = len(correspondentes) / max(1, len(alvo))
+                minimo = min(2, len(alvo))
+                if len(correspondentes) < minimo or proporcao < 0.30:
+                    continue
+                pontuacao = proporcao + min(len(correspondentes), 5) * 0.03
+                chave = hit.get("id")
+                if chave is not None and (
+                    chave not in candidatos or pontuacao > candidatos[chave][0]
+                ):
+                    candidatos[chave] = (pontuacao, hit)
+
+        except (requests.RequestException, ValueError, KeyError) as e:
+            print(f"   Pixabay: falha na busca ({type(e).__name__}).")
+
+    if not candidatos:
+        print("   Pixabay: nenhuma foto passou pelo filtro de compatibilidade.")
+        return None
+
+    melhor = sorted(candidatos.values(), key=lambda item: item[0], reverse=True)
+    topo = melhor[0][0]
+    finalistas = [hit for score, hit in melhor if score >= topo - 0.03][:3]
+
+    for escolha in finalistas:
+        try:
+            img = requests.get(escolha["largeImageURL"], timeout=60)
+            if img.ok:
+                salva = salvar_imagem(img.content, destino.with_suffix(""))
+                if salva:
+                    print(
+                        "   Pixabay: foto aprovada por correspondência de tags "
+                        f"({escolha.get('tags', '')})."
+                    )
+                    return salva
+        except (requests.RequestException, KeyError):
+            continue
+
+    return None
+
+
+OBSERVAÇÕES IMPORTANTES
+- A busca genérica "healthy food" deixa de ser usada.
+- O Pixabay só será aceito quando as tags da imagem coincidirem com a
+  descrição da cena. Se não houver correspondência, o programa interrompe
+  a geração daquela cena em vez de inserir uma foto aleatória.
+- Isso melhora bastante a seleção, mas não transforma o Pixabay em gerador
+  de imagens. A geração por IA continua sendo a primeira opção.
+- Não altere o workflow nem os Secrets para aplicar esta correção.
