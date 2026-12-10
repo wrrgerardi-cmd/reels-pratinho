@@ -520,12 +520,3 @@ def main():
     )
     (pasta / "legenda_post.txt").write_text(post, encoding="utf-8")
     print(f"\nConcluído: {pasta / 'final.mp4'}")
-    print(f"Legenda: {pasta / 'legenda_post.txt'}")
-
-
-if __name__ == "__main__":
-    try:
-        main()
-    except (RuntimeError, OSError, ValueError) as erro:
-        print(f"\nERRO: {erro}", file=sys.stderr)
-        raise SystemExit(1)
